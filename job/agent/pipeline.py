@@ -11,7 +11,9 @@ all further Claude calls for the rest of the run, but not the run itself.
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from datetime import date
 
 from job.agent import careers_repair, discovery, improvement, scout
@@ -26,6 +28,7 @@ from job.agent.titles_pr import open_title_suggestions_pr
 from job.agent.usage import record_usage
 from job.config import load_search_plan, load_watchlist_setting
 from job import coverage, fingerprint, sources_lifecycle
+from job.step_timer import StepTimer
 from job.fetchers import workday
 from job.locations import location_match as compute_location_match
 from job.ranking import EXCLUDED_HQ_COUNTRIES
@@ -39,6 +42,11 @@ from job.save_posting import CLASSIFICATION_METHOD, Candidate, canonical_active_
 from companies import detect_feed, normalize_company_name  # noqa: E402
 from sql_helpers import in_json  # noqa: E402
 
+# The clock discovery's time limit is measured on (BR-002); a module attribute so
+# tests can replace it.
+clock = time.monotonic
+DEFAULT_DISCOVERY_MINUTES_PER_RUN = 45.0
+
 
 async def run_agent_steps(
     db, *, run_id: int, companies: list[dict], titles_doc: dict, locations_setting: dict,
@@ -48,6 +56,7 @@ async def run_agent_steps(
     candidates: list[Candidate] | None = None,
     careers_step=None,
     run_claude=_default_run_claude,
+    step_timer: StepTimer | None = None,
 ) -> dict:
     outcome = {
         "discovery_count": 0, "discovery_new_count": 0, "candidate_new_count": 0, "classification_count": 0,
@@ -58,6 +67,7 @@ async def run_agent_steps(
         "steps_skipped": [], "steps_succeeded": [], "claude_limit_hit": False, "errors": [], "title_pr": None,
     }
     settings_ver = fingerprint.settings_version(titles_doc, locations_setting)
+    timer = step_timer if step_timer is not None else StepTimer()
 
     async def record(step: str, result) -> None:
         if result is not None:
@@ -117,23 +127,52 @@ async def run_agent_steps(
     ]
     discovery_report = discovery.DiscoveryReport()
 
+    # Saved as each batch finishes (BR-002.3), so a run stopped part way through
+    # discovery keeps every batch already done.
+    batch_totals = {"count": 0, "ids": [], "repeats": 0, "rejections": 0}
+
+    async def save_batch(done: discovery.BatchDone) -> None:
+        for usage_result in done.usage:
+            await record("discovery", usage_result)
+        if done.searched_ids:
+            clause, param = in_json("id", sorted(done.searched_ids))
+            await db.run(f"UPDATE companies SET last_discovery_searched_at = ? WHERE {clause}", now_iso, param)
+        count, ids, repeats, rejections = await _store_discovery_results(
+            db, done.results, now_iso=now_iso, locations_setting=locations_setting,
+            settings_version=settings_ver, titles_doc=titles_doc, candidates=candidates,
+        )
+        batch_totals["count"] += count
+        batch_totals["ids"].extend(ids)
+        batch_totals["repeats"] += repeats
+        batch_totals["rejections"] += rejections
+
     async def do_discovery():
         ordered = discovery.order_companies(discovery_companies, watchlist)
         search_plan = await load_search_plan(db, today)
         daily_search_budget = int(budget_settings.get("daily_search_budget") or 0)
         daily_remaining = max(daily_search_budget - status.today.searches, 0) if daily_search_budget > 0 else None
+        minutes = float(budget_settings.get("discovery_minutes_per_run") or DEFAULT_DISCOVERY_MINUTES_PER_RUN)
+        loop = asyncio.get_running_loop()
+
+        def on_batch(done: discovery.BatchDone) -> None:
+            # Called on discovery's worker thread; the saving runs on this loop.
+            asyncio.run_coroutine_threadsafe(save_batch(done), loop).result()
+
         try:
-            discovery.run_discovery(
+            # Off the event loop, so each batch can be saved while the next runs.
+            await asyncio.to_thread(
+                discovery.run_discovery,
                 ordered, titles_doc, locations_setting, search_plan,
                 model=budget_settings.get("model_discovery", "sonnet"),
                 search_limit_per_run=int(budget_settings.get("search_limit_per_run") or 35),
                 search_limit_per_company=int(budget_settings.get("search_limit_per_company") or 5),
                 daily_searches_remaining=daily_remaining,
                 run_claude=run_claude, report=discovery_report,
+                deadline=clock() + minutes * 60, time_limit_minutes=minutes, on_batch=on_batch,
             )
         finally:
-            # Every call spent real budget, including the ones before a usage
-            # limit stopped the step.
+            # Every call spent real budget. `on_batch` has recorded the finished
+            # batches; anything left here (none today) is recorded now.
             for usage_result in discovery_report.usage:
                 await record("discovery", usage_result)
             discovery_report.usage.clear()
@@ -143,29 +182,23 @@ async def run_agent_steps(
     if candidates is None:
         candidates = []
     if discovery_companies:
-        discovery_results = await guarded("discovery", do_discovery) or []
+        with timer.step("discovery"):
+            await guarded("discovery", do_discovery)
         outcome["discovery_planned_searches"] = discovery_report.planned_searches
         outcome["discovery_searches"] = discovery_report.searches_made
         outcome["discovery_batches"] = [b.line() for b in discovery_report.batches]
-        if discovery_report.searched_ids:
-            clause, param = in_json("id", sorted(discovery_report.searched_ids))
-            await db.run(f"UPDATE companies SET last_discovery_searched_at = ? WHERE {clause}", now_iso, param)
         if discovery_report.failed:
-            # Searches fell short even after the retry: the step failed, whatever it
-            # did find is still stored below, and the daily alert names it.
+            # Searches fell short even after the retry, or the time limit stopped
+            # discovery: the step failed, whatever it found is already stored, and
+            # the daily alert names it.
             if "discovery" in steps_succeeded:
                 steps_succeeded.discard("discovery")
                 outcome["steps_succeeded"].remove("discovery")
             outcome["errors"].append(f"discovery: {discovery_report.failed_reason}")
             outcome["discovery_failed"] = discovery_report.failed_reason
-        (
-            outcome["discovery_count"], discovery_ids, discovery_repeats, discovery_rejections,
-        ) = await _store_discovery_results(
-            db, discovery_results, now_iso=now_iso, locations_setting=locations_setting,
-            settings_version=settings_ver, titles_doc=titles_doc, candidates=candidates,
-        )
-        outcome["repeats_recognized"] += discovery_repeats
-        outcome["rejections_skipped"] += discovery_rejections
+        outcome["discovery_count"], discovery_ids = batch_totals["count"], batch_totals["ids"]
+        outcome["repeats_recognized"] += batch_totals["repeats"]
+        outcome["rejections_skipped"] += batch_totals["rejections"]
         outcome["discovery_new_count"] = len(discovery_ids)
 
     # Nothing is saved without a matched title (issue #68): results the rules
@@ -182,7 +215,8 @@ async def run_agent_steps(
             await record("classification", result)
             return decisions
 
-        decisions = await guarded("classification", do_classification) or []
+        with timer.step("classification"):
+            decisions = await guarded("classification", do_classification) or []
         saved = await _apply_classification_decisions(
             db, decisions, batch, now_iso=now_iso, settings_version=settings_ver,
             titles_doc=titles_doc, locations_setting=locations_setting,
@@ -205,7 +239,8 @@ async def run_agent_steps(
     # the rules couldn't place are appended to `candidates` and classified here.
     careers_start = len(candidates)
     if careers_step is not None:
-        careers_covered = await careers_step(candidates)
+        with timer.step("careers pages"):
+            careers_covered = await careers_step(candidates)
         covered_ids |= set(careers_covered or set())
         outcome["covered_count"] = len([c for c in companies if c["id"] in covered_ids])
         outcome["uncovered_count"] = len(companies) - outcome["covered_count"]
@@ -232,7 +267,8 @@ async def run_agent_steps(
         return found
 
     if scout_batch:
-        found_sources = await guarded("scout", do_scout) or []
+        with timer.step("scout"):
+            found_sources = await guarded("scout", do_scout) or []
         outcome["scout_count"] = await _store_scout_sources(
             db, found_sources, now_iso=now_iso, companies=scout_batch
         )
@@ -255,7 +291,8 @@ async def run_agent_steps(
         return found
 
     if flagged_companies:
-        replacements = await guarded("careers_repair", do_careers_repair) or []
+        with timer.step("careers repair"):
+            replacements = await guarded("careers_repair", do_careers_repair) or []
         outcome["careers_repair_count"] = await _store_careers_repair_proposals(
             db, replacements, companies=flagged_companies, now_iso=now_iso,
         )
@@ -276,7 +313,8 @@ async def run_agent_steps(
         await record("improvement", result)
         return payload
 
-    improvement_payload = await guarded("improvement", do_improvement)
+    with timer.step("improvement"):
+        improvement_payload = await guarded("improvement", do_improvement)
     if improvement_payload:
         await _store_search_plan(db, improvement_payload.get("search_plan"), today=today)
         await _store_proposals(db, improvement_payload.get("proposals") or [], now_iso=now_iso)

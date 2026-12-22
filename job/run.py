@@ -54,6 +54,7 @@ from job.d1_client import D1HttpDatabase
 from job import careers_snapshot, feed_health, feed_snapshot, fingerprint, sources_lifecycle
 from job.fetchers import listing_is_complete, run_fetcher
 from job.fetchers import careers_pages
+from job.step_timer import StepTimer
 from job.locations import location_match
 from job.matching import classify_posting, cycle_status
 from job.cleanup_unmatched import cleanup_unmatched, summary_line as cleanup_summary_line
@@ -818,6 +819,8 @@ def _claude_step_issues(agent_outcome: dict) -> list[str]:
 
 
 async def _run_body(db, run_id: int, started_at: str, kind: str, company_ids: list[int] | None) -> dict:
+    # Minutes per step, printed as each starts and ends (BR-002.4).
+    timer = StepTimer(clock=clock)
     ranking_summary = None
     if kind == "daily" and is_quarterly_refresh_day(today_central()):
         ranking_summary = await refresh_ranking(db)
@@ -888,10 +891,11 @@ async def _run_body(db, run_id: int, started_at: str, kind: str, company_ids: li
     # for classification. They are saved only if it matches them to a title, so
     # without Claude (a Check now run, or no credentials) none are saved.
     candidates: list[Candidate] = []
-    (
-        new_count, feed_ok, current_urls, no_source_count, feed_error_count, sources_found,
-        repeats_recognized, rejections_skipped, feeds_skipped,
-    ) = await _fetch_and_store(db, companies, titles_doc, locations_setting, run_id, candidates)
+    with timer.step("feeds"):
+        (
+            new_count, feed_ok, current_urls, no_source_count, feed_error_count, sources_found,
+            repeats_recognized, rejections_skipped, feeds_skipped,
+        ) = await _fetch_and_store(db, companies, titles_doc, locations_setting, run_id, candidates)
 
     # A feed whose address has returned "not found" run after run is cleared,
     # so the company goes back to the careers-page reader and the scout
@@ -972,6 +976,7 @@ async def _run_body(db, run_id: int, started_at: str, kind: str, company_ids: li
             # by patching `job.agent.client.run_claude_step` directly,
             # matching how `run_fetcher` is mocked below.
             run_claude=agent_client.run_claude_step,
+            step_timer=timer,
         )
         new_count += agent_outcome["discovery_new_count"]
         new_count += agent_outcome.get("candidate_new_count", 0)
@@ -995,10 +1000,11 @@ async def _run_body(db, run_id: int, started_at: str, kind: str, company_ids: li
             "steps_succeeded": [], "claude_limit_hit": False, "errors": [], "title_pr": None,
         }
 
-    await _verify_and_prune(
-        db, companies, feed_ok, current_urls, browser_budget,
-        unclear_reader=unclear_reader, careers_links=careers_links,
-    )
+    with timer.step("status checks"):
+        await _verify_and_prune(
+            db, companies, feed_ok, current_urls, browser_budget,
+            unclear_reader=unclear_reader, careers_links=careers_links,
+        )
 
     for unclear_result in unclear_results:
         await record_usage(db, run_id=run_id, step="unclear_page", result=unclear_result, now_iso=now_iso())
@@ -1080,6 +1086,11 @@ async def _run_body(db, run_id: int, started_at: str, kind: str, company_ids: li
                 f"{breakdown['covered']} companies covered, {breakdown['pages_loaded']} careers page(s) loaded, "
                 f"{breakdown['classified']} posting(s) classified."
             )
+    if agent_outcome is not None:
+        agent_outcome["step_minutes"] = dict(timer.minutes)
+    step_line = timer.summary_line()
+    if step_line:
+        summary += " " + step_line
     finished_at = now_iso()
     run_minutes = _minutes_between(started_at, finished_at)
     if run_minutes is not None:

@@ -169,6 +169,8 @@ def test_workflow_passes_run_source_to_the_job_run_step():
 
 def test_workflow_crons_and_guard_are_untouched_in_phase_1():
     text = _pending_daily_search()
-    assert re.findall(r'- cron: "([^"]+)"', text) == ["0 13 * * *", "0 14 * * *"]
+    # One cron since Henry removed the 14:00 UTC one on 2026-10-20 (commit 1d91749);
+    # BR-002 brought this pending copy back in line with the installed file.
+    assert re.findall(r'- cron: "([^"]+)"', text) == ["0 13 * * *"]
     assert "run: python -m job.schedule_guard" in text
     assert "cancel-in-progress: false" in text
