@@ -11,7 +11,6 @@ name: Daily search
 on:
   schedule:
     - cron: "0 13 * * *"
-    - cron: "0 14 * * *"
   workflow_dispatch:
     inputs:
       run_source:
@@ -27,7 +26,9 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Two hours (BR-002). Discovery and careers pages each stop at their own
+    # time limit, so a normal run finishes well inside this.
+    timeout-minutes: 120
     permissions:
       contents: write
       pull-requests: write
@@ -91,6 +92,10 @@ jobs:
           # Empty on a schedule event (no inputs exist there), which the job
           # records as "schedule".
           RUN_SOURCE: ${{ inputs.run_source }}
+          FEEDBACK_ISSUES_ENABLED: "true"
+          # Write output as it happens, so a stopped run's log shows the last
+          # step it reached (BR-002).
+          PYTHONUNBUFFERED: "1"
         run: python -m job.run
 
       - name: Close the run if the job was stopped

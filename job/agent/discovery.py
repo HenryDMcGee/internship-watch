@@ -11,10 +11,14 @@ the step is reported as failed, so discovery can't quietly do nothing again.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 from job import config  # noqa: F401 -- adds api/src to sys.path for the import below
-from job.agent.client import ClaudeCallError, ClaudeLimitError, ClaudeStepResult, resolve_model, run_claude_step
+from job.agent.client import (
+    STEP_TIMEOUT_SECONDS, ClaudeCallError, ClaudeLimitError, ClaudeStepResult, resolve_model, run_claude_step,
+)
 from job.agent.schemas import NONE_FOUND, ClaudeOutputError, parse_and_validate, validate_discovery_batch_output
 
 from companies import normalize_company_name  # noqa: E402
@@ -24,6 +28,10 @@ DEFAULT_SEARCH_LIMIT_PER_COMPANY = 5
 MAX_BATCH_SIZE = 20  # batches are 15 to 20 companies when there are enough companies to fill one
 MAX_CONSECUTIVE_EMPTY_CALLS = 2  # two calls in a row that made no searches: stop, don't burn budget
 REPLY_HEAD_CHARS = 500
+# BR-002: a batch is not started with less than this many seconds left before
+# the discovery deadline -- too little for a call that searches the web.
+MIN_BATCH_SECONDS = 120
+BATCH_TIMEOUT_SECONDS = STEP_TIMEOUT_SECONDS["discovery"]
 
 
 @dataclass
@@ -48,6 +56,15 @@ class BatchLog:
 
 
 @dataclass
+class BatchDone:
+    """One finished batch, handed to `run_discovery`'s `on_batch` (BR-002.3) so
+    the caller can save its postings and record its usage straight away."""
+    results: list[dict]
+    usage: list[ClaudeStepResult]
+    searched_ids: set
+
+
+@dataclass
 class DiscoveryReport:
     """Filled in as discovery runs, so a caller can still use what was found
     and record what was spent when a later batch raises (a usage limit).
@@ -61,6 +78,8 @@ class DiscoveryReport:
     searched_ids: set = field(default_factory=set)
     unsearched: list[str] = field(default_factory=list)
     failed_reason: str | None = None
+    # BR-002.2: discovery reached its time limit and left batches unstarted.
+    out_of_time: bool = False
 
     @property
     def failed(self) -> bool:
@@ -158,15 +177,19 @@ def _entries_by_company(payload: dict) -> dict[str, dict]:
 
 def _run_batch(
     batch: list[dict], *, label: str, titles_doc: dict, locations_setting: dict, search_plan: dict | None,
-    model: str, search_limit_per_company: int, run_claude, report: DiscoveryReport,
+    model: str, search_limit_per_company: int, run_claude, report: DiscoveryReport, timeout: int | None = None,
 ) -> tuple[list[dict], int]:
-    """One Claude call for `batch`. Returns (companies still unsearched, searches this call made)."""
+    """One Claude call for `batch`. Returns (companies still unsearched, searches this call made).
+    `timeout`, when given, replaces the step's usual timeout (BR-002.2)."""
     names = [c["name"] for c in batch]
     prompt = build_prompt(
         batch, titles_doc, locations_setting, search_plan, search_limit_per_company=search_limit_per_company,
     )
     try:
-        result = run_claude("discovery", prompt, model=model)
+        if timeout is None:
+            result = run_claude("discovery", prompt, model=model)
+        else:
+            result = run_claude("discovery", prompt, model=model, timeout=timeout)
     except ClaudeLimitError:
         raise
     except ClaudeCallError as exc:
@@ -230,10 +253,25 @@ def run_discovery(
     daily_searches_remaining: int | None = None,
     run_claude=run_claude_step,
     report: DiscoveryReport | None = None,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    time_limit_minutes: float | None = None,
+    on_batch: Callable[[BatchDone], None] | None = None,
 ) -> DiscoveryReport:
     """`companies` must already be in search order (`order_companies`). At
     most `search_limit_per_run` of them (fewer if the daily search allowance
     is lower) are searched this run, in batches of 15 to 20.
+
+    BR-002: with a `deadline` (a `clock()` value), no batch is started with
+    less than `MIN_BATCH_SECONDS` left, and a batch started with less than its
+    usual timeout left gets the time left instead. Companies not reached are
+    left for the next run, which searches the least recently searched first.
+    `time_limit_minutes` is only used to say so in `failed_reason`.
+
+    `on_batch`, when given, is called after each batch with that batch's
+    results, usage and searched company ids, and the usage is taken out of
+    `report.usage` so the caller records it once. `report.results` still
+    collects every result.
     """
     report = report if report is not None else DiscoveryReport()
     if not companies:
@@ -256,18 +294,35 @@ def run_discovery(
 
     def run(batch: list[dict], label: str) -> None:
         nonlocal empty_calls_in_a_row, stopped_early
+        timeout = None
+        if deadline is not None:
+            left = deadline - clock()
+            if left < MIN_BATCH_SECONDS:
+                report.out_of_time = True
+                unsearched.extend(batch)
+                return
+            if left < BATCH_TIMEOUT_SECONDS:
+                timeout = int(left)
+        results_before, usage_before, searched_before = len(report.results), len(report.usage), set(report.searched_ids)
         missed, searches = _run_batch(
             batch, label=label, titles_doc=titles_doc, locations_setting=locations_setting,
             search_plan=search_plan, model=model, search_limit_per_company=search_limit_per_company,
-            run_claude=run_claude, report=report,
+            run_claude=run_claude, report=report, timeout=timeout,
         )
+        if on_batch is not None:
+            usage = report.usage[usage_before:]
+            del report.usage[usage_before:]
+            on_batch(BatchDone(
+                results=list(report.results[results_before:]), usage=usage,
+                searched_ids=set(report.searched_ids) - searched_before,
+            ))
         unsearched.extend(missed)
         empty_calls_in_a_row = empty_calls_in_a_row + 1 if searches == 0 else 0
         if empty_calls_in_a_row >= MAX_CONSECUTIVE_EMPTY_CALLS:
             stopped_early = True
 
     for number, batch in enumerate(batches, start=1):
-        if stopped_early:
+        if stopped_early or report.out_of_time:
             unsearched.extend(batch)
             continue
         run(batch, f"batch {number}/{len(batches)}")
@@ -277,12 +332,12 @@ def run_discovery(
     retry_pool = list(unsearched)
     unsearched.clear()
     remaining = max(cap - report.searches_made, 0)
-    if retry_pool and not stopped_early:
+    if retry_pool and not stopped_early and not report.out_of_time:
         retry_now, retry_skipped = retry_pool[:remaining], retry_pool[remaining:]
         unsearched.extend(retry_skipped)
         retry_batches = split_batches(retry_now)
         for number, batch in enumerate(retry_batches, start=1):
-            if stopped_early:
+            if stopped_early or report.out_of_time:
                 unsearched.extend(batch)
                 continue
             run(batch, f"retry {number}/{len(retry_batches)}")
@@ -290,7 +345,14 @@ def run_discovery(
         unsearched.extend(retry_pool)
 
     report.unsearched = [c["name"] for c in unsearched]
-    if report.unsearched:
+    if report.unsearched and report.out_of_time:
+        limit = f"its {time_limit_minutes:g}-minute limit" if time_limit_minutes else "its time limit"
+        left = len(report.unsearched)
+        report.failed_reason = (
+            f"Discovery stopped at {limit}; {left} compan{'y' if left == 1 else 'ies'} left for the next run "
+            f"({', '.join(report.unsearched[:10])}{', ...' if left > 10 else ''})"
+        )
+    elif report.unsearched:
         report.failed_reason = (
             f"discovery made {report.searches_made} search(es) for {report.planned_companies} "
             f"compan{'y' if report.planned_companies == 1 else 'ies'}; {len(report.unsearched)} still unsearched "
